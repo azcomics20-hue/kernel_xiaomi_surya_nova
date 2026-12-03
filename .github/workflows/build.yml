@@ -63,7 +63,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote set-url origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/Cilok-LAB/android_kernel_xiaomi_surya
+          git remote set-url origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/azcomics20-hue/kernel_xiaomi_surya_nova
 
       - name: Set DATE and TAG
         run: |
