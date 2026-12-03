@@ -1,0 +1,439 @@
+name: NOVA X KernelSU Next Legacy Integration Trial
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - nova-x-kernelsu-next
+    paths:
+      - .github/workflows/nova-x-kernelsu-next-integration-trial.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nova-x-kernelsu-next-integration-trial
+  cancel-in-progress: false
+
+jobs:
+  integration-trial:
+    name: Apply pinned manual hooks and build (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      TARGET_BRANCH: nova-x-kernelsu-next
+      BASELINE_COMMIT: e9581fe386f913f8c46725af25dba22891c25f4e
+      KSU_NEXT_COMMIT: 8af3d4fec33be32fa5d3f8dae4f380fac45bf2cd
+
+    steps:
+      - name: Checkout NOVA X kernel fork
+        uses: actions/checkout@v4
+        with:
+          ref: nova-x-kernelsu-next
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify target repository and baseline
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = "azcomics20-hue/kernel_xiaomi_surya_nova"
+          test "$(git branch --show-current)" = "$TARGET_BRANCH"
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor "$BASELINE_COMMIT" HEAD
+          echo "Checked out $(git rev-parse HEAD) on $TARGET_BRANCH"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex build-essential \
+            libssl-dev libelf-dev libncurses-dev \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            python3 git wget xz-utils zip rsync
+
+      - name: Add and pin KernelSU Next Legacy source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test ! -e KernelSU-Next
+          git submodule add https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          git -C KernelSU-Next fetch --no-tags origin "$KSU_NEXT_COMMIT"
+          git -C KernelSU-Next checkout --detach "$KSU_NEXT_COMMIT"
+          test "$(git -C KernelSU-Next rev-parse HEAD)" = "$KSU_NEXT_COMMIT"
+          test -s KernelSU-Next/kernel/Kconfig
+          test -s KernelSU-Next/kernel/setup.sh
+          test -s KernelSU-Next/kernel/runtime/ksud_integration.c
+          echo "Pinned KernelSU Next commit: $(git -C KernelSU-Next rev-parse HEAD)"
+
+      - name: Preserve downstream KernelSU and link pinned source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -d drivers/kernelsu
+          test ! -L drivers/kernelsu
+          test ! -e drivers/kernelsu.downstream-backup
+          mv drivers/kernelsu drivers/kernelsu.downstream-backup
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          test -L drivers/kernelsu
+          test -s drivers/kernelsu/Kconfig
+          grep -Fq 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile
+          grep -Fq 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "Old downstream KernelSU preserved at drivers/kernelsu.downstream-backup"
+
+      - name: Apply exact-version manual hook patches
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+
+          MARK = "NOVA_X_KSU_NEXT_LEGACY_MANUAL_HOOK"
+
+          def load(path):
+              p = Path(path)
+              if not p.is_file():
+                  raise SystemExit(f"Missing source file: {path}")
+              return p.read_text()
+
+          def replace_once(text, old, new, label):
+              if new in text:
+                  return text
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"{label}: expected exactly one anchor, found {count}; aborting without fuzzy patch"
+                  )
+              return text.replace(old, new, 1)
+
+          def save(path, text):
+              Path(path).write_text(text)
+
+          # fs/exec.c: match the upstream manual integration API. The pinned
+          # handler does not dereference fd/flags in the sucompat path.
+          path = "fs/exec.c"
+          text = load(path)
+          if MARK not in text:
+              declaration = (
+                  f"/* {MARK} */\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,\n"
+                  "\t\t\t\tvoid *argv, void *envp, int *flags);\n"
+                  "#endif\n\n"
+              )
+              text = replace_once(
+                  text,
+                  "int do_execve(struct filename *filename,\n",
+                  declaration + "int do_execve(struct filename *filename,\n",
+                  "execve declaration",
+              )
+              native_start = text.find("int do_execve(struct filename *filename,\n")
+              native_end = text.find("\n}\nint do_execveat(", native_start)
+              if native_start < 0 or native_end < 0:
+                  raise SystemExit("Could not locate the complete native do_execve function")
+              native = text[native_start:native_end + 3]
+              native = replace_once(
+                  native,
+                  "\tstruct user_arg_ptr envp = { .ptr.native = __envp };\n",
+                  "\tstruct user_arg_ptr envp = { .ptr.native = __envp };\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
+                  "#endif\n",
+                  "native execve call",
+              )
+              text = text[:native_start] + native + text[native_end + 3:]
+
+              compat_start = text.find("static int compat_do_execve(struct filename *filename,")
+              compat_end = text.find("\n}\nstatic int compat_do_execveat(", compat_start)
+              if compat_start < 0 or compat_end < 0:
+                  raise SystemExit("Could not locate the complete compat_do_execve function")
+              compat = text[compat_start:compat_end + 3]
+              compat_anchor = (
+                  "\tstruct user_arg_ptr envp = {\n"
+                  "\t\t.is_compat = true,\n"
+                  "\t\t.ptr.compat = __envp,\n"
+                  "\t};\n"
+              )
+              compat = replace_once(
+                  compat,
+                  compat_anchor,
+                  compat_anchor +
+                  "#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_execveat((int *)AT_FDCWD, &filename, &argv, &envp, 0);\n"
+                  "#endif\n",
+                  "compat execve call",
+              )
+              text = text[:compat_start] + compat + text[compat_end + 3:]
+              save(path, text)
+
+          # fs/open.c: this exact branch has the compact faccessat wrapper.
+          path = "fs/open.c"
+          text = load(path)
+          if MARK not in text:
+              anchor = (
+                  "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n"
+                  "{\n"
+                  "\treturn do_faccessat(dfd, filename, mode, 0);\n"
+                  "}\n"
+              )
+              replacement = (
+                  f"/* {MARK} */\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,\n"
+                  "\t\tint *mode, int *flags);\n"
+                  "#endif\n\n"
+                  "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n"
+                  "{\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
+                  "#endif\n"
+                  "\treturn do_faccessat(dfd, filename, mode, 0);\n"
+                  "}\n"
+              )
+              text = replace_once(text, anchor, replacement, "faccessat hook")
+              save(path, text)
+
+          # fs/read_write.c: this pinned commit has the manual VFS-read helper.
+          # Do not use the Kprobes-only sys_read(unsigned int fd) helper.
+          path = "fs/read_write.c"
+          text = load(path)
+          if MARK not in text:
+              anchor = (
+                  "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)\n"
+                  "{\n"
+                  "\tssize_t ret;\n"
+              )
+              replacement = (
+                  f"/* {MARK} */\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,\n"
+                  "\t\t\t\t       size_t *count_ptr, loff_t **pos);\n"
+                  "#endif\n\n"
+                  "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)\n"
+                  "{\n"
+                  "\tssize_t ret;\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n"
+                  "#endif\n"
+              )
+              text = replace_once(text, anchor, replacement, "manual VFS read hook")
+              save(path, text)
+
+          # fs/stat.c: the pinned branch exposes newfstatat with these locals.
+          path = "fs/stat.c"
+          text = load(path)
+          if MARK not in text:
+              declaration_anchor = "#if !defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_SYS_NEWFSTATAT)\n"
+              declaration = (
+                  f"/* {MARK} */\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n"
+                  "#endif\n\n"
+              )
+              text = replace_once(text, declaration_anchor, declaration + declaration_anchor, "stat declaration")
+              function_anchor = (
+                  "SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,\n"
+                  "\t\tstruct stat __user *, statbuf, int, flag)\n"
+                  "{\n"
+                  "\tstruct kstat stat;\n"
+                  "\tint error;\n"
+              )
+              function_replacement = (
+                  "SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,\n"
+                  "\t\tstruct stat __user *, statbuf, int, flag)\n"
+                  "{\n"
+                  "\tstruct kstat stat;\n"
+                  "\tint error;\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_stat(&dfd, &filename, &flag);\n"
+                  "#endif\n"
+              )
+              text = replace_once(text, function_anchor, function_replacement, "newfstatat hook")
+              save(path, text)
+
+          # kernel/reboot.c: process KernelSU supercall before CAP_SYS_BOOT check.
+          path = "kernel/reboot.c"
+          text = load(path)
+          if MARK not in text:
+              declaration_anchor = (
+                  "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n"
+                  "\t\tvoid __user *, arg)\n"
+              )
+              declaration = (
+                  f"/* {MARK} */\n"
+                  "#ifdef CONFIG_KSU\n"
+                  "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n"
+                  "\t\t\t\t\tvoid __user **arg);\n"
+                  "#endif\n\n"
+              )
+              text = replace_once(text, declaration_anchor, declaration + declaration_anchor, "reboot declaration")
+              body_anchor = (
+                  "\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n"
+                  "\tchar buffer[256];\n"
+                  "\tint ret = 0;\n"
+              )
+              body_replacement = (
+                  body_anchor +
+                  "#ifdef CONFIG_KSU\n"
+                  "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+                  "#endif\n"
+              )
+              text = replace_once(text, body_anchor, body_replacement, "reboot hook")
+              save(path, text)
+
+          # Switch only downstream KSU-specific symbols; keep unrelated hardening
+          # and the existing kernel's normal Kprobes setting untouched.
+          path = "arch/arm64/configs/surya_defconfig"
+          lines = load(path).splitlines()
+          obsolete = {
+              "CONFIG_KSU_LSM_SECURITY_HOOKS",
+              "CONFIG_KSU_TAMPER_SYSCALL_TABLE",
+              "CONFIG_KSU_KPROBES_KSUD",
+              "CONFIG_KSU_KPROBE_HOOKS",
+              "CONFIG_KSU_SYSCALL_TABLE_HOOK",
+              "CONFIG_KSU_KPROBES_HOOK",
+              "CONFIG_KSU_MANUAL_HOOK",
+              "CONFIG_KSU",
+          }
+          filtered = []
+          for line in lines:
+              s = line.strip()
+              key = None
+              if s.startswith("CONFIG_") and "=" in s:
+                  key = s.split("=", 1)[0]
+              elif s.startswith("# CONFIG_") and s.endswith(" is not set"):
+                  key = s[2:].split(" is not set", 1)[0]
+              if key not in obsolete:
+                  filtered.append(line)
+          while filtered and not filtered[-1].strip():
+              filtered.pop()
+          filtered += [
+              "",
+              "# NOVA X: KernelSU Next Legacy manual hook mode",
+              "CONFIG_KSU=y",
+              "CONFIG_KSU_MANUAL_HOOK=y",
+              "",
+          ]
+          save(path, "\n".join(filtered))
+
+          # Assertions: every patched source has exactly one marker.
+          for filename in ("fs/exec.c", "fs/open.c", "fs/read_write.c", "fs/stat.c", "kernel/reboot.c"):
+              count = load(filename).count(MARK)
+              if count != 1:
+                  raise SystemExit(f"{filename}: expected one NOVA marker, found {count}")
+
+          print("Applied all five pinned KernelSU Next Legacy manual hook changes.")
+          print("Read path uses ksu_handle_vfs_read(), not Kprobes-only sys_read().")
+          PY
+
+      - name: Configure kernel and verify manual mode
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          make O=out ARCH=arm64 surya_defconfig
+          grep -qx 'CONFIG_KSU=y' out/.config
+          grep -qx 'CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          if grep -qx 'CONFIG_KSU_KPROBES_HOOK=y' out/.config; then
+            echo "ERROR: dynamic Kprobes hook mode selected unexpectedly."
+            exit 1
+          fi
+          cp out/.config out/surya-kernel.config
+          grep -E '^(CONFIG_KSU|CONFIG_KSU_MANUAL_HOOK|CONFIG_KPROBES|CONFIG_KRETPROBES|CONFIG_HAVE_SYSCALL_TRACEPOINTS|CONFIG_EXT4_FS)=' out/.config || true
+
+      - name: Download pinned AOSP Clang 21 toolchain
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p toolchain
+          wget -q --show-progress \
+            https://github.com/Impqxr/aosp_clang_ci/releases/download/13289611/clang-13289611-linux-x86.tar.xz \
+            -O clang.tar.xz
+          tar -xf clang.tar.xz -C toolchain
+          CLANG_BIN="$(find "$PWD/toolchain" -type f -name clang -perm -111 -print -quit)"
+          test -n "$CLANG_BIN"
+          echo "$(dirname "$CLANG_BIN")" >> "$GITHUB_PATH"
+
+      - name: Build KernelSU Next Legacy kernel
+        shell: bash
+        run: |
+          set -o pipefail
+          make -j2 O=out ARCH=arm64 \
+            CC=clang LD=ld.lld AS=llvm-as AR=llvm-ar \
+            NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            LLVM=1 LLVM_IAS=1 2>&1 | tee kernel-build.log
+          test -s out/arch/arm64/boot/Image
+          test -s out/arch/arm64/boot/Image.gz
+          test -s out/arch/arm64/boot/dtb.img
+          test -s out/arch/arm64/boot/dtbo.img
+          echo "NOVA X KernelSU Next Legacy integration build completed."
+
+      - name: Prepare patch and diagnostics (no repository push)
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          mkdir -p diagnostics
+          {
+            echo "NOVA X KernelSU Next Legacy Integration Trial"
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Branch: $TARGET_BRANCH"
+            echo "Kernel baseline: $BASELINE_COMMIT"
+            echo "KernelSU Next: $KSU_NEXT_COMMIT"
+            echo "Current kernel HEAD: $(git rev-parse HEAD 2>/dev/null || echo unavailable)"
+            echo "UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "No push or remote commit is performed by this workflow."
+          } > diagnostics/build-info.txt
+
+          if [ -d drivers/kernelsu.downstream-backup ]; then
+            tar -czf diagnostics/downstream-kernelsu-backup.tar.gz -C drivers kernelsu.downstream-backup || true
+          fi
+
+          if [ -s out/.config ]; then
+            cp out/.config diagnostics/surya-kernel.config
+          elif [ -s out/surya-kernel.config ]; then
+            cp out/surya-kernel.config diagnostics/surya-kernel.config
+          fi
+
+          if [ -s kernel-build.log ]; then
+            cp kernel-build.log diagnostics/kernel-build.log
+          fi
+
+          git diff --check > diagnostics/diff-check.txt 2>&1 || true
+          for path in .gitmodules KernelSU-Next drivers/kernelsu \
+              drivers/kernelsu.downstream-backup arch/arm64/configs/surya_defconfig \
+              fs/exec.c fs/open.c fs/read_write.c fs/stat.c kernel/reboot.c; do
+            if [ -e "$path" ] || [ -L "$path" ]; then
+              git add -A -- "$path" || true
+            fi
+          done
+          git diff --cached --check > diagnostics/staged-diff-check.txt 2>&1 || true
+          git diff --cached --binary HEAD > diagnostics/nova-kernelsu-next-integration.patch || true
+          git diff --cached --stat HEAD > diagnostics/change-summary.txt || true
+          git status --short > diagnostics/git-status.txt || true
+
+          if [ -s out/arch/arm64/boot/Image ]; then
+            (
+              cd out/arch/arm64/boot
+              sha256sum Image Image.gz dtb.img dtbo.img
+            ) > diagnostics/SHA256SUMS.txt 2>/dev/null || true
+          fi
+
+      - name: Upload integration trial artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-X-KernelSU-Next-Legacy-Integration-Trial
+          path: |
+            out/arch/arm64/boot/Image
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/dtb.img
+            out/arch/arm64/boot/dtbo.img
+            out/surya-kernel.config
+            diagnostics/
+            kernel-build.log
+          if-no-files-found: warn
+          retention-days: 14
