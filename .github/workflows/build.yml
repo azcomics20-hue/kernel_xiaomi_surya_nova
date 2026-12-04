@@ -1,115 +1,249 @@
-name: Build Kernel and Release
+name: NOVA X Kernel Build — Provenance & Diagnostics v3
 
 on:
   push:
+    branches:
+      - nova-x-kernelsu-next
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nova-x-kernel-build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   prepare:
+    name: Prepare immutable build metadata
     runs-on: ubuntu-latest
     outputs:
-      DATE: ${{ steps.setdate.outputs.DATE }}
+      build_id: ${{ steps.meta.outputs.build_id }}
+      build_utc: ${{ steps.meta.outputs.build_utc }}
     steps:
-      - id: setdate
+      - id: meta
+        name: Generate unique build ID
+        shell: bash
         run: |
-          echo "DATE=$(TZ=Asia/Jakarta date +%Y%m%d%H%M)" >> $GITHUB_OUTPUT
+          set -Eeuo pipefail
+          BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          BUILD_ID="${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}-$(date -u +%Y%m%d%H%M%S)"
+          echo "build_utc=${BUILD_UTC}" >> "$GITHUB_OUTPUT"
+          echo "build_id=${BUILD_ID}" >> "$GITHUB_OUTPUT"
+          echo "Build ID: ${BUILD_ID}"
+          echo "Build UTC: ${BUILD_UTC}"
 
-  build_kernel:
-    name: Build Kernel and Release
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.root }} kernel
     needs: prepare
-    strategy:
-      matrix:
-        include:
-          - variant: "staging"
-            root: "KSU"
-          - variant: "staging"
-            root: "NoKSU"
-
-    steps:
-    - name: Checkout Source
-      uses: actions/checkout@v4
-
-    - name: Set environment
-      run: |
-        echo "VARIANT=${{ matrix.variant }}" >> $GITHUB_ENV
-        echo "ROOT=${{ matrix.root }}" >> $GITHUB_ENV
-        echo "DATE=${{ needs.prepare.outputs.DATE }}" >> $GITHUB_ENV
-        echo "ARTIFACT=$GITHUB_WORKSPACE/artifact" >> $GITHUB_ENV
-
-    - name: Building
-      run: |
-        sudo apt install device-tree-compiler -y
-        mkdir -p ${{ env.ARTIFACT }}
-        chmod +x build.sh && ./build.sh ${{ env.ROOT }} ${{ env.DATE }} ${{ env.ARTIFACT }}
-
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: rethinking-${{ env.VARIANT }}-${{ env.ROOT }}-${{ env.DATE }}
-        path: ${{ env.ARTIFACT }}/*
-
-  create_release:
-    needs: [prepare, build_kernel]
     runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        root: [KSU, NoKSU]
+    env:
+      EXPECTED_REPOSITORY: azcomics20-hue/kernel_xiaomi_surya_nova
+      TARGET_BRANCH: nova-x-kernelsu-next
+      ROOT_VARIANT: ${{ matrix.root }}
+      BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+      BUILD_UTC: ${{ needs.prepare.outputs.build_utc }}
+      ARTIFACT_DIR: ${{ github.workspace }}/artifact
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify repository, branch and source identity
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPOSITORY" || {
+            echo "Unexpected repository: $GITHUB_REPOSITORY"; exit 1;
+          }
+          test "$GITHUB_REF_NAME" = "$TARGET_BRANCH" || {
+            echo "Unexpected branch: $GITHUB_REF_NAME"; exit 1;
+          }
+          test -f build.sh
+          mkdir -p "$ARTIFACT_DIR/diagnostics"
+          git rev-parse HEAD | tee "$ARTIFACT_DIR/diagnostics/kernel-source-commit.txt"
+          git status --short > "$ARTIFACT_DIR/diagnostics/source-status-before-build.txt"
+
+      - name: Install kernel build dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential device-tree-compiler flex \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            git libelf-dev libncurses-dev libssl-dev \
+            python3 rsync unzip wget xz-utils zip
+
+      - name: Build requested variant
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          set -o pipefail
+          chmod +x build.sh
+          ./build.sh "$ROOT_VARIANT" "$BUILD_ID" "$ARTIFACT_DIR" 2>&1 \
+            | tee "$ARTIFACT_DIR/diagnostics/workflow-build-wrapper.log"
+
+      - name: Collect kernel configuration and compiler diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          mkdir -p "$ARTIFACT_DIR/diagnostics"
+
+          if [ -s out/.config ]; then
+            cp out/.config "$ARTIFACT_DIR/diagnostics/surya-${ROOT_VARIANT}.config"
+          fi
+          if [ -s compile.log ]; then
+            cp compile.log "$ARTIFACT_DIR/diagnostics/compile.log"
+          fi
+          if [ -s out/vmlinux ]; then
+            cp out/vmlinux "$ARTIFACT_DIR/diagnostics/vmlinux" || true
+          fi
+
+          {
+            echo "Project: NOVA X Kernel"
+            echo "Device: POCO X3 NFC (surya)"
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Branch: $GITHUB_REF_NAME"
+            echo "Source commit: $(git rev-parse HEAD 2>/dev/null || echo unavailable)"
+            echo "Variant: $ROOT_VARIANT"
+            echo "Build ID: $BUILD_ID"
+            echo "Build UTC: $BUILD_UTC"
+            echo "Workflow run ID: $GITHUB_RUN_ID"
+            echo "Workflow attempt: $GITHUB_RUN_ATTEMPT"
+            echo "Build script: build.sh from the checked-out source commit"
+            echo "KernelSU Next: NOT asserted by this generic KSU/NoKSU build workflow"
+            echo "KSU variant means CONFIG_KSU enabled by build.sh; it does not independently prove KernelSU Next integration."
+          } > "$ARTIFACT_DIR/diagnostics/build-info-${ROOT_VARIANT}.txt"
+
+          if [ -s "$ARTIFACT_DIR/diagnostics/surya-${ROOT_VARIANT}.config" ]; then
+            grep -E '^(CONFIG_KSU|CONFIG_KSU_MANUAL_HOOK|CONFIG_KPROBES|CONFIG_KRETPROBES|CONFIG_HAVE_SYSCALL_TRACEPOINTS|CONFIG_EXT4_FS)=' \
+              "$ARTIFACT_DIR/diagnostics/surya-${ROOT_VARIANT}.config" \
+              > "$ARTIFACT_DIR/diagnostics/ksu-config-summary.txt" || true
+          fi
+
+      - name: Verify generated AnyKernel package
+        if: success()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mapfile -t packages < <(find "$ARTIFACT_DIR" -maxdepth 1 -type f -name 'rethinking-'"$ROOT_VARIANT"'-*.zip' -print)
+          test "${#packages[@]}" -eq 1 || {
+            echo "Expected exactly one package for $ROOT_VARIANT; found ${#packages[@]}";
+            find "$ARTIFACT_DIR" -maxdepth 2 -type f -print;
+            exit 1;
+          }
+          PACKAGE="${packages[0]}"
+          unzip -t "$PACKAGE"
+          unzip -Z1 "$PACKAGE" > "$ARTIFACT_DIR/diagnostics/package-file-list.txt"
+          grep -Eq '(^|/)Image\.gz$' "$ARTIFACT_DIR/diagnostics/package-file-list.txt"
+          grep -Eq '(^|/)dtb\.img$' "$ARTIFACT_DIR/diagnostics/package-file-list.txt"
+          grep -Eq '(^|/)dtbo\.img$' "$ARTIFACT_DIR/diagnostics/package-file-list.txt"
+          (
+            cd "$ARTIFACT_DIR"
+            sha256sum "$(basename "$PACKAGE")" > diagnostics/package-SHA256SUMS.txt
+          )
+          echo "Verified package: $PACKAGE"
+
+      - name: Upload build and diagnostics artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-X-Surya-${{ matrix.root }}-${{ needs.prepare.outputs.build_id }}
+          path: |
+            artifact/*.zip
+            artifact/diagnostics/**
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish-draft:
+    name: Publish draft release to NOVA X fork only
+    needs: [prepare, build]
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
-
+    env:
+      EXPECTED_REPOSITORY: azcomics20-hue/kernel_xiaomi_surya_nova
+      TARGET_BRANCH: nova-x-kernelsu-next
+      BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+      BUILD_UTC: ${{ needs.prepare.outputs.build_utc }}
+      RELEASE_TAG: nova-x-${{ needs.prepare.outputs.build_id }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup git authentication
+      - name: Verify destination repository and branch
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote set-url origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/azcomics20-hue/kernel_xiaomi_surya_nova
+          set -Eeuo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPOSITORY" || {
+            echo "Refusing to publish outside $EXPECTED_REPOSITORY"; exit 1;
+          }
+          test "$GITHUB_REF_NAME" = "$TARGET_BRANCH" || {
+            echo "Refusing release from branch $GITHUB_REF_NAME"; exit 1;
+          }
+          echo "Release target verified: $GITHUB_REPOSITORY"
+          echo "Release tag: $RELEASE_TAG"
 
-      - name: Set DATE and TAG
-        run: |
-          echo "TAG=${{ needs.prepare.outputs.DATE }}" >> $GITHUB_ENV
-
-      - name: Download all artifacts
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          path: artifact
+          path: release-artifacts
+          pattern: NOVA-X-Surya-*
+          merge-multiple: false
 
-      - name: Create Git tag
+      - name: Verify both variants and produce combined checksums
+        shell: bash
         run: |
-          git tag -a "$TAG" -m "ilysm tirr"
-          git push origin "$TAG"
+          set -Eeuo pipefail
+          find release-artifacts -type f -print
+          KSU_PACKAGE="$(find release-artifacts -type f -name 'rethinking-KSU-*.zip' -print -quit)"
+          NOKSU_PACKAGE="$(find release-artifacts -type f -name 'rethinking-NoKSU-*.zip' -print -quit)"
+          test -n "$KSU_PACKAGE"
+          test -n "$NOKSU_PACKAGE"
+          find release-artifacts -type f -name '*.zip' -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > release-artifacts/SHA256SUMS.txt
+          test -s release-artifacts/SHA256SUMS.txt
+          cat release-artifacts/SHA256SUMS.txt
 
-      - name: Upload artifacts to release
-        uses: softprops/action-gh-release@v1
+      - name: Create draft release in this repository
+        uses: softprops/action-gh-release@v2
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         with:
-          tag_name: ${{ env.TAG }}
-          files: artifact/**
+          token: ${{ github.token }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: NOVA X Surya Kernel — ${{ env.BUILD_ID }}
+          draft: true
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: |
+            release-artifacts/**/*.zip
+            release-artifacts/**/*.txt
+            release-artifacts/**/*.config
+            release-artifacts/**/*.log
+            release-artifacts/SHA256SUMS.txt
           body: |
-            Device Target: POCO X3 NFC (surya)
-            Kernel Source: https://github.com/Cilok-LAB/android_kernel_xiaomi_surya.git
-            Kernel Version: 4.14.357
-            Clang Version: AOSP Clang v21.0.0
+            ## NOVA X Kernel — experimental draft
 
-            ### Changelog:
-            - https://github.com/Cilok-LAB/android_kernel_xiaomi_surya/commits/rethinking
+            - Device: POCO X3 NFC (`surya`)
+            - Repository: https://github.com/azcomics20-hue/kernel_xiaomi_surya_nova
+            - Branch: `nova-x-kernelsu-next`
+            - Source commit: `${{ github.sha }}`
+            - Build ID: `${{ env.BUILD_ID }}`
+            - Build UTC: `${{ env.BUILD_UTC }}`
+            - Variants: `KSU` and `NoKSU`
 
-            ### Notes
-            *Flash carefully. Do not interrupt the synchronization.*
-            *MIUI/HyperOS and AOSP/A support*
-            *Android 11-17 support*
+            **Important identity note:** `KSU` means the checked-out `build.sh` enabled `CONFIG_KSU`. This workflow does not itself integrate KernelSU Next, and the KSU label must not be interpreted as proof of KernelSU Next Legacy integration. Use the dedicated pinned integration-trial report and patch to establish that separately.
 
-            ### Flash this module if you using ksu variant:
-            - https://github.com/backslashxx/mountify/releases/tag/203
-
-            ### Recommend Manager (Choose one!):
-            - Official KernelSU: https://t.me/CilokG05/492
-            - KernelSU-Next: https://t.me/CilokG05/489
-            - xxKernelSU: https://t.me/CilokG05/491
-            - KowSU: https://t.me/CilokG05/493
-            - MamboSU: https://t.me/CilokG05/494
-            - Wild KSU: https://t.me/CilokG05/497
-            - Rsuntk KSU: https://t.me/CilokG05/490
-            - ReSukiSU: https://t.me/CilokG05/495
-            - SukiSU-Ultra: https://t.me/CilokG05/496
+            This is a draft experimental release. A successful compile does not prove that the package boots on the target device. Do not flash until the source revision, configuration, package contents, and device boot compatibility have been reviewed.
